@@ -1094,18 +1094,32 @@ cudf.DataFrame.to_feather : Write out feather-format for DataFrames.
 doc_to_hdf: Callable = docfmt_partial(docstring=_docstring_to_hdf)
 
 _docstring_read_feather = """
-Load an feather object from the file path, returning a DataFrame.
+Read a Feather file into a DataFrame.
 
 Parameters
 ----------
-path : string
-    File path
+path : str, path-like, or file-like
+    Input file.
 columns : list, default=None
     If not None, only these columns will be read from the file.
+memory_map : bool, default=False
+    If True, use PyArrow with memory mapping.
+use_threads : bool, default=True
+    If False, use PyArrow with a single thread.
+storage_options : dict, default None
+    Connection options for the filesystem.
+filesystem : fsspec.AbstractFileSystem, default None
+    Filesystem to use for the input path.
 
 Returns
 -------
 DataFrame
+
+Notes
+-----
+Supported local Feather V2 files are read on the GPU. Other inputs, including
+Feather V1 files, use PyArrow. ``memory_map=True`` or ``use_threads=False``
+also selects PyArrow.
 
 Examples
 --------
@@ -1136,7 +1150,24 @@ Write a DataFrame to the feather format.
 Parameters
 ----------
 path : str
-    File path
+    Output path.
+compression : {{"lz4", "zstd", "uncompressed", None}}, default None
+    Buffer compression codec. None selects LZ4 on the GPU writer.
+compression_level : int, default None
+    Compression level. Setting it uses PyArrow.
+chunksize : int, default None
+    Maximum number of rows in each record batch.
+version : int, default 2
+    Feather format version. Version 1 uses PyArrow.
+storage_options : dict, default None
+    Connection options for the filesystem.
+filesystem : fsspec.AbstractFileSystem, default None
+    Filesystem to use for the output path.
+
+Notes
+-----
+The GPU writer handles supported Feather V2 column types. Categorical and
+interval columns use PyArrow. The DataFrame index is omitted.
 
 See Also
 --------

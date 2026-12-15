@@ -18,6 +18,7 @@ I/O Functions
     avro
     csv
     experimental
+    feather
     json
     orc
     parquet
