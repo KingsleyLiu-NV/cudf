@@ -3,83 +3,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <cudf/detail/utilities/cuda_memcpy.hpp>
-#include <cudf/io/config_utils.hpp>
-#include <cudf/io/data_sink.hpp>
-#include <cudf/logger.hpp>
-#include <cudf/utilities/error.hpp>
+#include "file_sink.hpp"
 
-#include <kvikio/file_handle.hpp>
+#include <cudf/detail/utilities/cuda_memcpy.hpp>
+#include <cudf/io/data_sink.hpp>
+#include <cudf/utilities/error.hpp>
 
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 
 namespace cudf {
 namespace io {
-
-/**
- * @brief Implementation class for storing data into a local file.
- */
-class file_sink : public data_sink {
- public:
-  explicit file_sink(std::string const& filepath)
-  {
-    kvikio_integration::set_up_kvikio();
-    _kvikio_file = kvikio::FileHandle(filepath, "w");
-    CUDF_EXPECTS(!_kvikio_file.closed(), "KvikIO did not open the file successfully.");
-    CUDF_LOG_INFO("Writing a file using kvikIO, with compatibility mode %s.",
-                  _kvikio_file.get_compat_mode_manager().is_compat_mode_preferred() ? "on" : "off");
-  }
-
-  // Marked as NOLINT because we are calling a virtual method in the destructor
-  ~file_sink() override { flush(); }  // NOLINT
-
-  void host_write(void const* data, size_t size) override
-  {
-    _kvikio_file.pwrite(data, size, _bytes_written).get();
-    _bytes_written += size;
-  }
-
-  void flush() override
-  {
-    // kvikio::FileHandle::pwrite() makes system calls that reach the kernel buffer cache. This
-    // process does not involve application buffer. Therefore calls to ::fflush() or
-    // ofstream::flush() do not apply.
-  }
-
-  size_t bytes_written() override { return _bytes_written; }
-
-  [[nodiscard]] bool supports_device_write() const override { return true; }
-
-  [[nodiscard]] bool is_device_write_preferred(size_t size) const override
-  {
-    return supports_device_write();
-  }
-
-  std::future<void> device_write_async(void const* gpu_data,
-                                       size_t size,
-                                       cuda::stream_ref stream) override
-  {
-    if (!supports_device_write()) CUDF_FAIL("Device writes are not supported for this file.");
-
-    size_t const offset = _bytes_written;
-    _bytes_written += size;
-    stream.sync();
-
-    // Start the write now via the capture-initializer; only the `.get()` wait is deferred.
-    return std::async(std::launch::deferred,
-                      [fut = _kvikio_file.pwrite(gpu_data, size, offset)]() mutable { fut.get(); });
-  }
-
-  void device_write(void const* gpu_data, size_t size, cuda::stream_ref stream) override
-  {
-    return device_write_async(gpu_data, size, stream).get();
-  }
-
- private:
-  size_t _bytes_written = 0;
-  kvikio::FileHandle _kvikio_file;
-};
 
 /**
  * @brief Implementation class for storing data into a std::vector.
