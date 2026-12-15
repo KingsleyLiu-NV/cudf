@@ -5,6 +5,7 @@
 
 #include "io/orc/orc.hpp"
 #include "io/parquet/reader_impl_helpers.hpp"
+#include "io/utilities/file_sink.hpp"
 
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/getenv_or.hpp>
@@ -16,11 +17,13 @@
 #include <cudf/io/detail/avro.hpp>
 #include <cudf/io/detail/codec.hpp>
 #include <cudf/io/detail/csv.hpp>
+#include <cudf/io/detail/feather.hpp>
 #include <cudf/io/detail/json.hpp>
 #include <cudf/io/detail/orc.hpp>
 #include <cudf/io/detail/parquet.hpp>
 #include <cudf/io/detail/utils.hpp>
 #include <cudf/io/experimental/cudftable.hpp>
+#include <cudf/io/feather.hpp>
 #include <cudf/io/json.hpp>
 #include <cudf/io/orc.hpp>
 #include <cudf/io/orc_metadata.hpp>
@@ -206,10 +209,19 @@ std::vector<std::unique_ptr<cudf::io::datasource>> make_datasources(source_info 
 
 namespace {
 
-std::vector<std::unique_ptr<data_sink>> make_datasinks(sink_info const& info)
+std::vector<std::unique_ptr<data_sink>> make_datasinks(
+  sink_info const& info, file_sink::write_policy policy = file_sink::write_policy::standard)
 {
   switch (info.type()) {
-    case io_type::FILEPATH: return cudf::io::data_sink::create(info.filepaths());
+    case io_type::FILEPATH: {
+      auto const& paths = info.filepaths();
+      std::vector<std::unique_ptr<data_sink>> sinks;
+      sinks.reserve(paths.size());
+      for (auto const& path : paths) {
+        sinks.push_back(std::make_unique<file_sink>(path, policy));
+      }
+      return sinks;
+    }
     case io_type::HOST_BUFFER: return cudf::io::data_sink::create(info.buffers());
     case io_type::VOID: {
       std::vector<std::unique_ptr<data_sink>> sinks;
@@ -1377,4 +1389,68 @@ packed_table read_cudftable(cudftable_reader_options const& options,
 }
 
 }  // namespace experimental
+
+void feather_writer_options::set_compression(compression_type compression)
+{
+  CUDF_EXPECTS(compression == compression_type::NONE || compression == compression_type::LZ4 ||
+                 compression == compression_type::ZSTD,
+               "Feather only supports NONE, LZ4 and ZSTD compression");
+  _compression = compression;
+}
+
+void feather_writer_options::set_max_rows_per_batch(size_type rows)
+{
+  CUDF_EXPECTS(rows > 0, "Feather record batches must contain at least one row");
+  _max_rows_per_batch = rows;
+}
+
+feather_writer_options_builder feather_writer_options::builder(sink_info const& sink,
+                                                               table_view const& table)
+{
+  return feather_writer_options_builder(sink, table);
+}
+
+feather_reader_options_builder feather_reader_options::builder(source_info src)
+{
+  return feather_reader_options_builder(std::move(src));
+}
+
+/**
+ * @copydoc cudf::io::write_feather
+ */
+void write_feather(feather_writer_options const& options, cuda::stream_ref stream)
+{
+  CUDF_FUNC_RANGE();
+
+  auto const& output = options.get_sink();
+  CUDF_EXPECTS(output.num_sinks() == 1, "Feather format only supports single sink");
+  auto const sinks = make_datasinks(output, file_sink::write_policy::optimize_posix_appends);
+
+  auto column_names = options.get_column_metadata();
+  if (column_names.empty()) {
+    std::transform(options.get_column_names().begin(),
+                   options.get_column_names().end(),
+                   std::back_inserter(column_names),
+                   [](auto const& name) { return column_name_info{name}; });
+  }
+  feather::detail::write_feather(sinks.front().get(),
+                                 options.get_table(),
+                                 column_names,
+                                 options.get_compression(),
+                                 options.get_max_rows_per_batch(),
+                                 stream);
+}
+
+/**
+ * @copydoc cudf::io::read_feather
+ */
+table_with_metadata read_feather(feather_reader_options const& options,
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+
+  return cudf::io::feather::detail::read_feather(options, stream, mr).data;
+}
+
 }  // namespace cudf::io
