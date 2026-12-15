@@ -6425,13 +6425,16 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             it does not support automatically setting index column(s).
         """
         out = super().from_arrow(table)
-        if table.num_columns == 0:
+        return out._apply_arrow_pandas_metadata(table.schema.pandas_metadata)
+
+    def _apply_arrow_pandas_metadata(self, pd_meta: dict | None) -> Self:
+        out = self
+        if not out._num_columns:
             # Match pyarrow's to_pandas: empty tables produce object dtype
             # columns, not the cudf default string dtype.
             out._data.label_dtype = np.dtype("O")
-        if isinstance(table.schema.pandas_metadata, dict):
+        if isinstance(pd_meta, dict):
             # Maybe set .index or .columns attributes
-            pd_meta = table.schema.pandas_metadata
             if "column_indexes" in pd_meta:
                 out._data._level_names = [
                     col_meta["name"] for col_meta in pd_meta["column_indexes"]
@@ -7958,11 +7961,31 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         )
 
     @ioutils.doc_to_feather()
-    def to_feather(self, path, *args, **kwargs):
+    def to_feather(
+        self,
+        path,
+        compression=None,
+        compression_level=None,
+        chunksize=None,
+        version=2,
+        storage_options=None,
+        filesystem=None,
+        **kwargs,
+    ):
         """{docstring}"""
         from cudf.io import feather
 
-        feather.to_feather(self, path, *args, **kwargs)
+        feather.to_feather(
+            self,
+            path,
+            compression=compression,
+            compression_level=compression_level,
+            chunksize=chunksize,
+            version=version,
+            storage_options=storage_options,
+            filesystem=filesystem,
+            **kwargs,
+        )
 
     @ioutils.doc_dataframe_to_csv()
     def to_csv(

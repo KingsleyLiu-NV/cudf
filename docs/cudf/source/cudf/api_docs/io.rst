@@ -70,11 +70,6 @@ Feather
    read_feather
    DataFrame.to_feather
 
-.. warning::
-
-   Feather reader and writers are not GPU accelerated. These currently use CPU via Pandas.
-   This may be GPU accelerated in the future.
-
 Avro
 ~~~~
 .. autosummary::
