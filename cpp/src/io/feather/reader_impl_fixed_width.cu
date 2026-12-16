@@ -40,6 +40,7 @@
 
 namespace cudf::io::feather::detail {
 namespace {
+namespace fixed_width {
 
 using owning_columns = std::vector<std::unique_ptr<column>>;
 using device_bytes   = device_span<std::uint8_t const>;
@@ -67,10 +68,10 @@ class staged_batch {
   cudf::detail::futures_wait_guard<decltype(_pending)> _wait_on_error{_pending};
 
  public:
-  staged_batch(datasource& source,
-               record_batch const& batch,
-               cuda::stream_ref stream,
-               memory_resources mr)
+  void read_batch_data(datasource& source,
+                       record_batch const& batch,
+                       cuda::stream_ref stream,
+                       memory_resources mr)
   {
     CUDF_FUNC_RANGE();
     std::vector<buffer_range> buffers;
@@ -121,6 +122,9 @@ class staged_batch {
         stream.sync();
       }
     }
+    for (std::size_t i = 0; i < _pending.size(); ++i) {
+      CUDF_EXPECTS(_pending[i].get() == _expected[i], "Short device read from Feather source");
+    }
   }
 
   [[nodiscard]] device_bytes buffer(buffer_range range) const
@@ -136,12 +140,11 @@ class staged_batch {
     return _storage.size() + (_decoded ? _decoded->storage.size() : 0);
   }
 
-  [[nodiscard]] bool decode(record_batch const& batch, cuda::stream_ref stream, memory_resources mr)
+  [[nodiscard]] bool decompress_lz4(record_batch const& batch,
+                                    host_frame_offsets& host_frames,
+                                    cuda::stream_ref stream,
+                                    memory_resources mr)
   {
-    for (std::size_t i = 0; i < _pending.size(); ++i) {
-      CUDF_EXPECTS(_pending[i].get() == _expected[i], "Short device read from Feather source");
-    }
-    if (batch.codec == body_codec::none) { return true; }
     CUDF_EXPECTS(batch.codec == body_codec::lz4_frame, "Unsupported Feather compression");
     std::vector<ipc_buffer> inputs;
     for (auto const& array : batch.arrays) {
@@ -151,9 +154,17 @@ class staged_batch {
         inputs.push_back({buffer(range), range.minimum_bytes});
       }
     }
-    _decoded = decode_lz4_frames(inputs, stream, mr);
-    if (_decoded && !_decoded->aliases_input) { _storage = rmm::device_buffer{}; }
-    return _decoded.has_value();
+    _decoded = decompress_lz4_frames(inputs, stream, mr);
+    if (!_decoded->host_indices.empty()) {
+      for (auto const& [offset, index] : _decoded_offsets) {
+        if (std::ranges::binary_search(_decoded->host_indices, index)) {
+          host_frames.insert(offset);
+        }
+      }
+      return false;
+    }
+    if (!_decoded->aliases_input) { _storage = rmm::device_buffer{}; }
+    return true;
   }
 };
 
@@ -225,6 +236,7 @@ struct loaded_dictionaries {
 std::optional<loaded_dictionaries> read_dictionaries(datasource& source,
                                                      read_plan const& plan,
                                                      bool expand_dictionaries,
+                                                     host_frame_offsets& host_frames,
                                                      cuda::stream_ref stream,
                                                      memory_resources mr)
 {
@@ -259,8 +271,12 @@ std::optional<loaded_dictionaries> read_dictionaries(datasource& source,
       }
     }
     if (destinations.empty()) { continue; }
-    auto staged = std::make_unique<staged_batch>(source, combined, stream, mr);
-    if (!staged->decode(combined, stream, mr)) { return std::nullopt; }
+    auto staged = std::make_unique<staged_batch>();
+    staged->read_batch_data(source, combined, stream, mr);
+    if (codec == body_codec::lz4_frame &&
+        !staged->decompress_lz4(combined, host_frames, stream, mr)) {
+      return std::nullopt;
+    }
     auto const payload_bytes = std::accumulate(
       combined.arrays.begin(), combined.arrays.end(), size_t{0}, [](auto total, auto const& array) {
         return total + array.data.minimum_bytes;
@@ -459,11 +475,12 @@ size_t record_window_size(std::span<record_batch const> batches,
   return count;
 }
 
-std::optional<owning_columns> read_records(
+std::optional<owning_columns> read_record_batches(
   datasource& source,
   read_plan const& plan,
   std::unordered_map<int64_t, dictionary_keys> const& dictionaries,
   bool decode_dictionaries,
+  host_frame_offsets& host_frames,
   cuda::stream_ref stream,
   memory_resources mr)
 {
@@ -491,9 +508,9 @@ std::optional<owning_columns> read_records(
   auto result = allocate_outputs();
   if (plan.rows == 0) { return result; }
 
-  uint32_t first_row     = 0;
-  auto const temp_mr     = mr.get_temporary_mr();
-  auto const write_batch = [&](record_batch const& batch, staged_batch const& staged) {
+  uint32_t first_row             = 0;
+  auto const temp_mr             = mr.get_temporary_mr();
+  auto const materialize_columns = [&](record_batch const& batch, staged_batch const& staged) {
     auto const rows = static_cast<uint32_t>(batch.arrays.front().size);
     std::vector<batch_column> jobs;
     jobs.reserve(plan.fields.size());
@@ -568,44 +585,47 @@ std::optional<owning_columns> read_records(
     }
 
     auto const& input = count == 1 ? first : combined;
-    staged_batch staged{source, input, stream, mr};
-    if (!staged.decode(input, stream, mr)) { return std::nullopt; }
+    staged_batch staged;
+    staged.read_batch_data(source, input, stream, mr);
+    if (input.codec == body_codec::lz4_frame &&
+        !staged.decompress_lz4(input, host_frames, stream, mr)) {
+      return std::nullopt;
+    }
     for (auto const& batch : batches) {
-      write_batch(batch, staged);
+      materialize_columns(batch, staged);
     }
     remaining = remaining.subspan(count);
   }
   return result;
 }
 
+}  // namespace fixed_width
 }  // namespace
 
-std::optional<feather_read_result> try_read_fixed_width(datasource& source,
-                                                        file_footer const& file,
-                                                        std::vector<std::string> const& columns,
-                                                        bool decode_dictionaries,
-                                                        cuda::stream_ref stream,
-                                                        memory_resources mr)
+std::optional<feather_read_result> read_fixed_width(datasource& source,
+                                                    read_plan plan,
+                                                    host_frame_offsets& host_frames,
+                                                    bool decode_dictionaries,
+                                                    cuda::stream_ref stream,
+                                                    memory_resources mr)
 {
-  auto plan = read_fixed_width_metadata(source, file, columns);
-  if (!plan) { return std::nullopt; }
-
   auto const temporary = mr.as_temporary();
-  auto dictionaries    = read_dictionaries(
-    source, *plan, decode_dictionaries, stream, decode_dictionaries ? temporary : mr);
+  auto dictionaries    = fixed_width::read_dictionaries(
+    source, plan, decode_dictionaries, host_frames, stream, decode_dictionaries ? temporary : mr);
   if (!dictionaries) { return std::nullopt; }
-  auto records = read_records(source, *plan, dictionaries->keys, decode_dictionaries, stream, mr);
+  auto records = fixed_width::read_record_batches(
+    source, plan, dictionaries->keys, decode_dictionaries, host_frames, stream, mr);
   if (!records) { return std::nullopt; }
 
   table_metadata metadata;
-  metadata.per_file_user_data.emplace_back(std::move(plan->user_metadata));
-  metadata.num_rows_per_source.push_back(plan->rows);
+  metadata.per_file_user_data.emplace_back(std::move(plan.user_metadata));
+  metadata.num_rows_per_source.push_back(plan.rows);
   std::vector<size_type> ordered_columns;
-  owning_columns result;
-  result.reserve(plan->fields.size());
-  metadata.schema_info.reserve(plan->fields.size());
-  for (std::size_t i = 0; i < plan->fields.size(); ++i) {
-    auto const& field = plan->fields[i];
+  fixed_width::owning_columns result;
+  result.reserve(plan.fields.size());
+  metadata.schema_info.reserve(plan.fields.size());
+  for (std::size_t i = 0; i < plan.fields.size(); ++i) {
+    auto const& field = plan.fields[i];
     metadata.schema_info.push_back({.name = field.name, .is_nullable = field.nullable});
     auto values = std::move((*records)[i]);
     if (!field.dictionary || decode_dictionaries) {

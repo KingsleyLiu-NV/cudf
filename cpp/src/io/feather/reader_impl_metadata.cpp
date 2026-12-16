@@ -129,7 +129,8 @@ block_range check_block(fb::Block const& block, std::size_t footer_offset)
 
 fb::Message const& verify_message(host_span<uint8_t const> storage,
                                   buffer_range body,
-                                  fb::MessageHeader header)
+                                  fb::MessageHeader header,
+                                  fb::MetadataVersion version)
 {
   auto const* data    = storage.data();
   auto const prefixed = read_uint32(data) == continuation;
@@ -144,25 +145,27 @@ fb::Message const& verify_message(host_span<uint8_t const> storage,
   CUDF_EXPECTS(message->header_type() == header &&
                  message->bodyLength() == static_cast<std::int64_t>(body.bytes),
                "Arrow IPC message disagrees with its footer");
-  CUDF_EXPECTS(message->version() == fb::MetadataVersion_V5,
-               "Inconsistent Feather metadata versions");
+  CUDF_EXPECTS(message->version() == version, "Inconsistent Feather metadata versions");
   return *message;
 }
 
 // Small dictionaries place many metadata messages close together. Read ahead over small
 // gaps, and issue nearby and scattered reads in bounded groups. Consume in footer order
 // so dictionary deltas retain their order regardless of physical placement.
-template <typename Consume>
-bool read_messages(datasource& source,
-                   host_span<block_range const> blocks,
-                   fb::MessageHeader header,
-                   Consume consume)
+std::vector<batch_message> read_messages(datasource& source,
+                                         host_span<block_range const> blocks,
+                                         fb::MessageHeader header,
+                                         fb::MetadataVersion version,
+                                         std::vector<std::unique_ptr<uint8_t[]>>& storage)
 {
+  std::vector<batch_message> messages;
+  messages.reserve(blocks.size());
   struct metadata_read {
     size_t first;
     size_t last;
     size_t offset;
-    std::vector<uint8_t> bytes;
+    size_t size;
+    std::unique_ptr<uint8_t[]> bytes;
   };
   constexpr size_t read_ahead_gap   = 4096;
   constexpr size_t read_ahead_limit = 128 * 1024;
@@ -186,7 +189,8 @@ bool read_messages(datasource& source,
       auto const size = end - range.offset;
       // A single large message is allowed, with no other reads in its group.
       if (!reads.empty() && size > budget) { break; }
-      reads.push_back({first, last, range.offset, std::vector<uint8_t>(size)});
+      reads.push_back(
+        {first, last, range.offset, size, std::make_unique_for_overwrite<uint8_t[]>(size)});
       budget -= std::min(size, budget);
       first = last;
     }
@@ -195,20 +199,21 @@ bool read_messages(datasource& source,
     pending.reserve(reads.size());
     cudf::detail::futures_wait_guard guard{pending};
     for (auto& read : reads) {
-      pending.push_back(source.host_read_async(read.offset, read.bytes.size(), read.bytes.data()));
+      pending.push_back(source.host_read_async(read.offset, read.size, read.bytes.get()));
     }
     for (size_t i = 0; i < reads.size(); ++i) {
-      auto const& read = reads[i];
-      CUDF_EXPECTS(pending[i].get() == read.bytes.size(), "Short read from Feather source");
+      auto& read = reads[i];
+      CUDF_EXPECTS(pending[i].get() == read.size, "Short read from Feather source");
       for (auto j = read.first; j < read.last; ++j) {
         auto const& block  = blocks[j];
         auto const message = host_span<uint8_t const>{
-          read.bytes.data() + (block.metadata.offset - read.offset), block.metadata.bytes};
-        if (!consume(verify_message(message, block.body, header), block.body)) { return false; }
+          read.bytes.get() + (block.metadata.offset - read.offset), block.metadata.bytes};
+        messages.push_back({&verify_message(message, block.body, header, version), block.body});
       }
+      storage.push_back(std::move(read.bytes));
     }
   }
-  return true;
+  return messages;
 }
 
 buffer_range check_buffer(fb::Buffer const& buffer,
@@ -303,14 +308,45 @@ file_footer read_footer(datasource& source)
   return footer;
 }
 
-std::optional<read_plan> read_fixed_width_metadata(datasource& source,
-                                                   file_footer const& file,
-                                                   std::vector<std::string> const& columns)
+batch_metadata read_batch_metadata(datasource& source, file_footer const& file)
 {
   CUDF_FUNC_RANGE();
   auto const footer_offset = file.offset;
   auto const* footer       = fb::GetFooter(file.data());
-  auto const* schema       = footer->schema();
+  std::vector<buffer_range> blocks;
+  auto collect = [&](auto const* entries) {
+    std::vector<block_range> ranges;
+    if (entries == nullptr) { return ranges; }
+    ranges.reserve(entries->size());
+    for (auto const* block : *entries) {
+      auto const range = check_block(*block, footer_offset);
+      blocks.push_back({range.metadata.offset, range.metadata.bytes + range.body.bytes});
+      ranges.push_back(range);
+    }
+    return ranges;
+  };
+  auto const dictionaries = collect(footer->dictionaries());
+  auto const records      = collect(footer->recordBatches());
+  std::ranges::sort(blocks, {}, &buffer_range::offset);
+  for (std::size_t i = 1; i < blocks.size(); ++i) {
+    CUDF_EXPECTS(blocks[i - 1].offset + blocks[i - 1].bytes <= blocks[i].offset,
+                 "Overlapping Feather IPC blocks");
+  }
+
+  batch_metadata metadata;
+  metadata.dictionaries = read_messages(
+    source, dictionaries, fb::MessageHeader_DictionaryBatch, footer->version(), metadata.storage);
+  metadata.records = read_messages(
+    source, records, fb::MessageHeader_RecordBatch, footer->version(), metadata.storage);
+  return metadata;
+}
+
+std::optional<read_plan> make_fixed_width_plan(file_footer const& file,
+                                               batch_metadata const& metadata,
+                                               std::vector<std::string> const& columns)
+{
+  auto const* footer = fb::GetFooter(file.data());
+  auto const* schema = footer->schema();
   if (footer->version() != fb::MetadataVersion_V5 ||
       schema->endianness() != fb::Endianness_Little || schema->fields()->size() == 0) {
     return std::nullopt;
@@ -378,59 +414,28 @@ std::optional<read_plan> read_fixed_width_metadata(datasource& source,
     }
   }
 
-  std::vector<buffer_range> blocks;
-  auto collect = [&](auto const* entries) {
-    std::vector<block_range> ranges;
-    if (entries == nullptr) { return ranges; }
-    ranges.reserve(entries->size());
-    for (auto const* block : *entries) {
-      auto const range = check_block(*block, footer_offset);
-      blocks.push_back({range.metadata.offset, range.metadata.bytes + range.body.bytes});
-      ranges.push_back(range);
+  for (auto const& [message, body] : metadata.dictionaries) {
+    auto const* dictionary = message->header_as_DictionaryBatch();
+    CUDF_EXPECTS(dictionary != nullptr, "Missing Arrow dictionary batch");
+    auto const found = dictionary_types.find(dictionary->id());
+    if (found == dictionary_types.end()) { continue; }
+    auto& batches = plan.dictionaries[dictionary->id()];
+    CUDF_EXPECTS(dictionary->isDelta() == !batches.empty(), "Invalid Arrow dictionary delta order");
+    auto batch = read_batch(dictionary->data(), body, {found->second});
+    if (!batch || batch->arrays.front().null_count != 0) { return std::nullopt; }
+    batches.push_back(std::move(*batch));
+  }
+  for (auto const& [message, body] : metadata.records) {
+    auto const* record = message->header_as_RecordBatch();
+    auto const batch   = read_batch(record, body, physical_types);
+    if (!batch) { return std::nullopt; }
+    plan.rows = checked_rows(static_cast<std::int64_t>(plan.rows) + record->length());
+    record_batch selected_batch{batch->codec, {}};
+    selected_batch.arrays.reserve(selected.size());
+    for (auto const i : selected) {
+      selected_batch.arrays.push_back(batch->arrays[i]);
     }
-    return ranges;
-  };
-  auto const dictionaries = collect(footer->dictionaries());
-  auto const records      = collect(footer->recordBatches());
-  std::ranges::sort(blocks, {}, &buffer_range::offset);
-  for (std::size_t i = 1; i < blocks.size(); ++i) {
-    CUDF_EXPECTS(blocks[i - 1].offset + blocks[i - 1].bytes <= blocks[i].offset,
-                 "Overlapping Feather IPC blocks");
-  }
-
-  if (!read_messages(source,
-                     dictionaries,
-                     fb::MessageHeader_DictionaryBatch,
-                     [&](auto const& message, auto body) {
-                       auto const* dictionary = message.header_as_DictionaryBatch();
-                       CUDF_EXPECTS(dictionary != nullptr, "Missing Arrow dictionary batch");
-                       auto const found = dictionary_types.find(dictionary->id());
-                       if (found == dictionary_types.end()) { return true; }
-                       auto& batches = plan.dictionaries[dictionary->id()];
-                       CUDF_EXPECTS(dictionary->isDelta() == !batches.empty(),
-                                    "Invalid Arrow dictionary delta order");
-                       auto batch = read_batch(dictionary->data(), body, {found->second});
-                       if (!batch || batch->arrays.front().null_count != 0) { return false; }
-                       batches.push_back(std::move(*batch));
-                       return true;
-                     })) {
-    return std::nullopt;
-  }
-  if (!read_messages(
-        source, records, fb::MessageHeader_RecordBatch, [&](auto const& message, auto body) {
-          auto const* record = message.header_as_RecordBatch();
-          auto const batch   = read_batch(record, body, physical_types);
-          if (!batch) { return false; }
-          plan.rows = checked_rows(static_cast<std::int64_t>(plan.rows) + record->length());
-          record_batch selected_batch{batch->codec, {}};
-          selected_batch.arrays.reserve(selected.size());
-          for (auto const i : selected) {
-            selected_batch.arrays.push_back(batch->arrays[i]);
-          }
-          plan.batches.push_back(std::move(selected_batch));
-          return true;
-        })) {
-    return std::nullopt;
+    plan.batches.push_back(std::move(selected_batch));
   }
   if (plan.rows != 0) {
     for (auto const& [id, type] : dictionary_types) {

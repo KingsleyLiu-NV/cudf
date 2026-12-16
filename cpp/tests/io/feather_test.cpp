@@ -63,7 +63,14 @@ auto build_schema(flatbuffers::FlatBufferBuilder& builder, std::string const& co
   return ipc::CreateSchema(builder, ipc::Endianness_Little, fields);
 }
 
-enum class lz4_fixture { none, padded, short_blocks, linked_blocks, bad_content_checksum };
+enum class lz4_fixture {
+  none,
+  padded,
+  short_blocks,
+  linked_blocks,
+  mixed_blocks,
+  bad_content_checksum
+};
 
 constexpr auto short_block_count = 65;
 constexpr auto short_block_size  = 64;
@@ -75,7 +82,8 @@ std::vector<uint8_t> make_ipc_file(uint8_t validity               = 1,
                                    std::string const& column_name = "values")
 {
   auto const lz4             = fixture != lz4_fixture::none;
-  auto const linked_blocks   = fixture == lz4_fixture::linked_blocks;
+  auto const mixed           = fixture == lz4_fixture::mixed_blocks;
+  auto const linked_blocks   = mixed || fixture == lz4_fixture::linked_blocks;
   auto const multiple_blocks = linked_blocks || fixture == lz4_fixture::short_blocks ||
                                fixture == lz4_fixture::bad_content_checksum;
   auto const block_count = linked_blocks ? 2 : short_block_count;
@@ -103,7 +111,19 @@ std::vector<uint8_t> make_ipc_file(uint8_t validity               = 1,
   auto const offset = output.size();
 
   std::vector<uint8_t> body;
-  if (!multiple_blocks) {
+  if (mixed) {
+    // The padded validity bitmap needs host parsing (>64 blocks). The linked value
+    // frame in the same record batch must still use the device parser.
+    append_uint32(body, short_block_count);
+    append_uint32(body, 0);
+    append_uint32(body, 0x184d2204);
+    body.insert(body.end(), {0x60, 0x40, 0x82});
+    for (int i = 0; i < short_block_count; ++i) {
+      append_uint32(body, 0x80000001);
+      body.push_back(i == 0 ? validity : 0xff);
+    }
+    append_uint32(body, 0);
+  } else if (!multiple_blocks) {
     if (lz4) {
       // The validity bitmap is stored with a -1 compression prefix.
       append_uint32(body, 0xffffffff);
@@ -163,7 +183,7 @@ std::vector<uint8_t> make_ipc_file(uint8_t validity               = 1,
   builder.Clear();
   auto const rows =
     static_cast<int64_t>(multiple_blocks ? block_count * short_block_size / sizeof(int32_t) : 2);
-  std::array const nodes{ipc::FieldNode{rows, multiple_blocks ? 0 : 1}};
+  std::array const nodes{ipc::FieldNode{rows, multiple_blocks && !mixed ? 0 : 1}};
   std::array const ranges{ipc::Buffer{0, static_cast<int64_t>(validity_bytes)},
                           ipc::Buffer{value_offset, static_cast<int64_t>(value_bytes)}};
   auto const buffer_vector = builder.CreateVectorOfStructs(ranges.data(), ranges.size());
@@ -262,6 +282,22 @@ TEST_F(FeatherReaderTest, ReadsLz4BlocksWithCrossBlockReferences)
 
   std::vector<int32_t> const values(2 * short_block_size / sizeof(int32_t), 0);
   cudf::test::fixed_width_column_wrapper<int32_t> const expected(values.begin(), values.end());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result.tbl->view().column(0));
+}
+
+TEST_F(FeatherReaderTest, ReadsIndependentAndLinkedLz4FramesInSameBatch)
+{
+  auto const input = make_ipc_file(0xfe, 8, lz4_fixture::mixed_blocks);
+  auto const options =
+    feather_reader_options::builder(cudf::io::source_info(cudf::host_span<uint8_t const>{input}))
+      .build();
+  auto const result = read_feather(options, stream(), resources());
+
+  std::vector<int32_t> const values(2 * short_block_size / sizeof(int32_t), 0);
+  std::vector<bool> valid(values.size(), true);
+  valid.front() = false;
+  cudf::test::fixed_width_column_wrapper<int32_t> const expected(
+    values.begin(), values.end(), valid.begin());
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result.tbl->view().column(0));
 }
 

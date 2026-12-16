@@ -26,6 +26,10 @@
 #include <string>
 
 namespace cudf::io::feather::detail {
+namespace nvcomp = cudf::io::detail::nvcomp;
+using cudf::io::detail::codec_exec_result;
+using cudf::io::detail::codec_status;
+
 namespace {
 
 constexpr auto max_blocks        = 64U;
@@ -252,13 +256,17 @@ merge_blocks(uint8_t const* input, uint8_t* output, lz4_block const* blocks, uin
 
 // One thread block per IPC buffer. Validate every offset and match before passing the
 // reframed byte stream to nvCOMP, including when hardware decompression is available.
-__global__ void scan_frames(device_span<ipc_buffer const> inputs,
-                            lz4_block* all_blocks,
-                            frame_info* metadata)
+__global__ void parse_lz4_frames_on_device(device_span<ipc_buffer const> inputs,
+                                           lz4_block* all_blocks,
+                                           frame_info* metadata)
 {
   auto const i      = blockIdx.x;
   auto const lane   = threadIdx.x;
   auto const buffer = inputs[i];
+  if (buffer.encoded.size() > cuda::std::numeric_limits<uint32_t>::max()) {
+    if (lane == 0) { metadata[i] = {frame_status::unsupported, 0, 0, 0, false}; }
+    return;
+  }
   auto const prefix = little64(buffer.encoded.data());
   if (prefix == cuda::std::numeric_limits<uint64_t>::max()) {
     if (lane == 0) {
@@ -382,12 +390,12 @@ __global__ void collect_lz4_block_descriptors(frame_info const* metadata,
     block.source_offset, block.source_size_and_raw_flag, block.decoded_size};
 }
 
-__global__ void assemble_lz4_payloads(device_span<ipc_buffer const> inputs,
-                                      frame_info const* metadata,
-                                      frame_destination const* destinations,
-                                      lz4_block const* all_blocks,
-                                      uint8_t* decoded,
-                                      uint8_t* encoded)
+__global__ void merge_lz4_blocks(device_span<ipc_buffer const> inputs,
+                                 frame_info const* metadata,
+                                 frame_destination const* destinations,
+                                 lz4_block const* all_blocks,
+                                 uint8_t* decoded,
+                                 uint8_t* encoded)
 {
   auto const i    = blockIdx.x;
   auto const info = metadata[i];
@@ -407,11 +415,11 @@ __global__ void assemble_lz4_payloads(device_span<ipc_buffer const> inputs,
   }
 }
 
-__global__ void check_content(device_span<ipc_buffer const> inputs,
-                              frame_info const* metadata,
-                              frame_destination const* destinations,
-                              uint8_t const* decoded,
-                              uint8_t* errors)
+__global__ void verify_lz4_checksums(device_span<ipc_buffer const> inputs,
+                                     frame_info const* metadata,
+                                     frame_destination const* destinations,
+                                     uint8_t const* decoded,
+                                     uint8_t* errors)
 {
   auto const i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= inputs.size()) { return; }
@@ -424,8 +432,8 @@ __global__ void check_content(device_span<ipc_buffer const> inputs,
   errors[i]          = xxh32(output, info.decoded_bytes) != expected;
 }
 
-__global__ void check_content_fallback(device_span<lz4_content_checksum const> checks,
-                                       uint8_t* errors)
+__global__ void verify_lz4_checksums(device_span<lz4_content_checksum const> checks,
+                                     uint8_t* errors)
 {
   auto const i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= checks.size()) { return; }
@@ -479,6 +487,45 @@ void copy_blocks(std::vector<block_copy> const& blocks,
     src.begin(), dst.begin(), lengths.begin(), blocks.size(), stream, mr);
 }
 
+// Both frame parsers supply aligned device spans. Keep allocation and alignment
+// decisions with each caller, and submit and validate the batch in one place.
+void decompress(nvcomp::compression_type type,
+                std::vector<device_span<uint8_t const>> const& encoded_inputs,
+                std::vector<device_span<uint8_t>> const& decoded_outputs,
+                size_t max_decoded,
+                size_t decoded_size,
+                cuda::stream_ref stream,
+                memory_resources mr)
+{
+  if (encoded_inputs.empty()) { return; }
+  auto const codec_name = type == nvcomp::compression_type::LZ4 ? "LZ4" : "ZSTD";
+  if (auto const reason = nvcomp::is_decompression_disabled(type)) {
+    CUDF_FAIL(std::string{"nvCOMP "} + codec_name + " decompression is unavailable: " + *reason);
+  }
+  auto const temp_mr   = mr.get_temporary_mr();
+  auto const d_encoded = cudf::detail::make_device_uvector_async(encoded_inputs, stream, temp_mr);
+  auto const d_decoded = cudf::detail::make_device_uvector_async(decoded_outputs, stream, temp_mr);
+  rmm::device_uvector<codec_exec_result> statuses(encoded_inputs.size(), stream, temp_mr);
+  // The shared adapter honors SKIPPED entries in the caller's results buffer.
+  thrust::fill(rmm::exec_policy_nosync(stream, temp_mr),
+               statuses.begin(),
+               statuses.end(),
+               codec_exec_result{0, codec_status::FAILURE});
+  nvcomp::batched_decompress(
+    type, d_encoded, d_decoded, statuses, max_decoded, decoded_size, stream, mr);
+  auto const results = cudf::detail::make_host_vector(statuses, stream);
+  for (size_t i = 0; i < results.size(); ++i) {
+    CUDF_EXPECTS(results[i].status == codec_status::SUCCESS &&
+                   results[i].bytes_written == decoded_outputs[i].size(),
+                 std::string{"Feather "} + codec_name + " decompression failed for batch buffer " +
+                   std::to_string(i) + " (encoded bytes " +
+                   std::to_string(encoded_inputs[i].size()) + ", expected " +
+                   std::to_string(decoded_outputs[i].size()) + ", decoded " +
+                   std::to_string(results[i].bytes_written) + ", status " +
+                   std::to_string(static_cast<int>(results[i].status)) + ")");
+  }
+}
+
 }  // namespace
 
 void verify_lz4_content_checksums(std::vector<lz4_content_checksum> const& checks,
@@ -490,7 +537,7 @@ void verify_lz4_content_checksums(std::vector<lz4_content_checksum> const& check
   auto const temporary   = mr.get_temporary_mr();
   auto const d_checks    = cudf::detail::make_device_uvector_async(checks, stream, temporary);
   rmm::device_uvector<uint8_t> errors(checks.size(), stream, temporary);
-  check_content_fallback<<<(checks.size() + threads - 1) / threads, threads, 0, stream.get()>>>(
+  verify_lz4_checksums<<<(checks.size() + threads - 1) / threads, threads, 0, stream.get()>>>(
     d_checks, errors.data());
   CUDF_CUDA_TRY(cudaPeekAtLastError());
   auto const results = cudf::detail::make_host_vector(errors, stream);
@@ -498,32 +545,26 @@ void verify_lz4_content_checksums(std::vector<lz4_content_checksum> const& check
                "Invalid content checksum in Feather LZ4 frame");
 }
 
-std::optional<decoded_buffers> decode_lz4_frames(std::vector<ipc_buffer> const& inputs,
-                                                 cuda::stream_ref stream,
-                                                 memory_resources mr)
+decoded_buffers decompress_lz4_frames(std::vector<ipc_buffer> const& inputs,
+                                      cuda::stream_ref stream,
+                                      memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   if (inputs.empty()) { return decoded_buffers{}; }
   for (auto const& buffer : inputs) {
     CUDF_EXPECTS(buffer.encoded.size() >= ipc_prefix_bytes, "Missing Arrow IPC compression prefix");
-    if (buffer.encoded.size() > std::numeric_limits<uint32_t>::max()) { return std::nullopt; }
   }
   auto const temp_mr  = mr.get_temporary_mr();
   auto const d_inputs = cudf::detail::make_device_uvector_async(inputs, stream, temp_mr);
   rmm::device_uvector<lz4_block> blocks(inputs.size() * max_blocks, stream, temp_mr);
   rmm::device_uvector<frame_info> d_metadata(inputs.size(), stream, temp_mr);
-  scan_frames<<<inputs.size(), max_blocks, 0, stream.get()>>>(
+  parse_lz4_frames_on_device<<<inputs.size(), max_blocks, 0, stream.get()>>>(
     d_inputs, blocks.data(), d_metadata.data());
   CUDF_CUDA_TRY(cudaPeekAtLastError());
   auto const metadata = cudf::detail::make_host_vector(d_metadata, stream);
   CUDF_EXPECTS(std::ranges::none_of(
                  metadata, [](auto const& info) { return info.status == frame_status::invalid; }),
                "Invalid LZ4 frame in Feather buffer");
-  if (std::ranges::any_of(
-        metadata, [](auto const& info) { return info.status == frame_status::unsupported; })) {
-    return std::nullopt;
-  }
-
   size_t encoded_size = 0;
   size_t decoded_size = 0;
   std::vector<frame_destination> destinations(inputs.size());
@@ -580,14 +621,14 @@ std::optional<decoded_buffers> decode_lz4_frames(std::vector<ipc_buffer> const& 
     }
   }
 
-  decoded_buffers result{rmm::device_buffer(decoded_size, stream, temp_mr), {}};
+  decoded_buffers result{rmm::device_buffer(decoded_size, stream, temp_mr), {}, false, {}};
   result.views.reserve(inputs.size());
   rmm::device_buffer encoded_storage(encoded_size, stream, temp_mr);
   auto* decoded = static_cast<uint8_t*>(result.storage.data());
   auto* encoded = static_cast<uint8_t*>(encoded_storage.data());
   auto const d_destinations =
     cudf::detail::make_device_uvector_async(destinations, stream, temp_mr);
-  assemble_lz4_payloads<<<inputs.size(), 128, 0, stream.get()>>>(
+  merge_lz4_blocks<<<inputs.size(), 128, 0, stream.get()>>>(
     d_inputs, d_metadata.data(), d_destinations.data(), blocks.data(), decoded, encoded);
   CUDF_CUDA_TRY(cudaPeekAtLastError());
   copy_blocks(direct_copies, decoded, encoded, stream, mr);
@@ -598,6 +639,7 @@ std::optional<decoded_buffers> decode_lz4_frames(std::vector<ipc_buffer> const& 
   for (size_t i = 0; i < inputs.size(); ++i) {
     auto const info    = metadata[i];
     auto const offsets = destinations[i];
+    if (info.status == frame_status::unsupported) { result.host_indices.push_back(i); }
     if (info.decoded_bytes == 0) {
       result.views.emplace_back();
     } else if (info.block_count == 0) {
@@ -618,40 +660,17 @@ std::optional<decoded_buffers> decode_lz4_frames(std::vector<ipc_buffer> const& 
     max_decoded = std::max(max_decoded, block.destination_size);
   }
 
-  if (!encoded_inputs.empty()) {
-    auto const d_encoded = cudf::detail::make_device_uvector_async(encoded_inputs, stream, temp_mr);
-    auto const d_decoded =
-      cudf::detail::make_device_uvector_async(decoded_outputs, stream, temp_mr);
-    rmm::device_uvector<cudf::io::detail::codec_exec_result> statuses(
-      encoded_inputs.size(), stream, temp_mr);
-    // The shared adapter honors SKIPPED entries in the caller's results buffer.
-    thrust::fill(rmm::exec_policy_nosync(stream, temp_mr),
-                 statuses.begin(),
-                 statuses.end(),
-                 cudf::io::detail::codec_exec_result{0, cudf::io::detail::codec_status::FAILURE});
-    cudf::io::detail::nvcomp::batched_decompress(cudf::io::detail::nvcomp::compression_type::LZ4,
-                                                 d_encoded,
-                                                 d_decoded,
-                                                 statuses,
-                                                 max_decoded,
-                                                 decoded_size,
-                                                 stream,
-                                                 mr);
-    auto const results = cudf::detail::make_host_vector(statuses, stream);
-    for (size_t i = 0; i < results.size(); ++i) {
-      CUDF_EXPECTS(results[i].status == cudf::io::detail::codec_status::SUCCESS &&
-                     results[i].bytes_written == decoded_outputs[i].size(),
-                   "Feather LZ4 decompression failed for batch buffer " + std::to_string(i) +
-                     " (encoded bytes " + std::to_string(encoded_inputs[i].size()) + ", expected " +
-                     std::to_string(decoded_outputs[i].size()) + ", decoded " +
-                     std::to_string(results[i].bytes_written) + ", status " +
-                     std::to_string(static_cast<int>(results[i].status)) + ")");
-    }
-  }
+  decompress(nvcomp::compression_type::LZ4,
+             encoded_inputs,
+             decoded_outputs,
+             max_decoded,
+             decoded_size,
+             stream,
+             mr);
   if (std::ranges::any_of(metadata, &frame_info::has_content_checksum)) {
     constexpr auto threads = 128;
     rmm::device_uvector<uint8_t> errors(inputs.size(), stream, temp_mr);
-    check_content<<<(inputs.size() + threads - 1) / threads, threads, 0, stream.get()>>>(
+    verify_lz4_checksums<<<(inputs.size() + threads - 1) / threads, threads, 0, stream.get()>>>(
       d_inputs, d_metadata.data(), d_destinations.data(), decoded, errors.data());
     CUDF_CUDA_TRY(cudaPeekAtLastError());
     auto const checks = cudf::detail::make_host_vector(errors, stream);
@@ -662,13 +681,9 @@ std::optional<decoded_buffers> decode_lz4_frames(std::vector<ipc_buffer> const& 
   return result;
 }
 
-namespace nvcomp = cudf::io::detail::nvcomp;
-using cudf::io::detail::codec_exec_result;
-using cudf::io::detail::codec_status;
-
-std::vector<frame_chunk> parse_lz4_frame(std::span<uint8_t const> frame,
-                                         std::size_t decoded_size,
-                                         std::optional<uint32_t>& content_checksum)
+std::vector<frame_chunk> parse_lz4_frame_on_host(std::span<uint8_t const> frame,
+                                                 std::size_t decoded_size,
+                                                 std::optional<uint32_t>& content_checksum)
 {
   std::size_t pos  = 0;
   auto const check = [&](std::size_t count) {
@@ -752,8 +767,8 @@ std::vector<frame_chunk> parse_lz4_frame(std::span<uint8_t const> frame,
   return chunks;
 }
 
-std::vector<frame_chunk> parse_zstd_frames(std::span<uint8_t const> frames,
-                                           std::size_t decoded_size)
+std::vector<frame_chunk> parse_zstd_frames_on_host(std::span<uint8_t const> frames,
+                                                   std::size_t decoded_size)
 {
   struct zstd_frame {
     std::size_t offset;
@@ -850,9 +865,6 @@ void decompress(nvcomp::compression_type type,
 {
   if (tasks.empty()) { return; }
   auto const codec_name = type == nvcomp::compression_type::LZ4 ? "LZ4" : "ZSTD";
-  if (auto const reason = nvcomp::is_decompression_disabled(type)) {
-    CUDF_FAIL(std::string{"nvCOMP "} + codec_name + " decompression is unavailable: " + *reason);
-  }
   auto const temp_mr    = mr.get_temporary_mr();
   auto const alignment  = nvcomp::decompress_required_alignment(type);
   auto const is_aligned = [&](void const* ptr) {
@@ -894,23 +906,7 @@ void decompress(nvcomp::compression_type type,
     max_chunk_size = std::max(max_chunk_size, task.dst_size);
     total_size += task.dst_size;
   }
-  auto const d_inputs  = cudf::detail::make_device_uvector_async(inputs, stream, temp_mr);
-  auto const d_outputs = cudf::detail::make_device_uvector_async(outputs, stream, temp_mr);
-  // nvCOMP leaves results that are already SKIPPED untouched, so they must be initialized
-  std::vector<codec_exec_result> const initial_results(tasks.size(), {0, codec_status::FAILURE});
-  auto d_results = cudf::detail::make_device_uvector_async(initial_results, stream, temp_mr);
-
-  nvcomp::batched_decompress(
-    type, d_inputs, d_outputs, d_results, max_chunk_size, total_size, stream, mr);
-
-  auto const results = cudf::detail::make_host_vector(d_results, stream);
-  for (std::size_t i = 0; i < tasks.size(); ++i) {
-    CUDF_EXPECTS(results[i].status == codec_status::SUCCESS,
-                 std::string{"nvCOMP failed to decompress a Feather "} + codec_name + " chunk");
-    CUDF_EXPECTS(results[i].bytes_written == tasks[i].dst_size,
-                 std::string{"Feather "} + codec_name +
-                   " chunk decompressed to an unexpected size; this layout is not supported");
-  }
+  decompress(type, inputs, outputs, max_chunk_size, total_size, stream, mr);
 }
 
 }  // namespace cudf::io::feather::detail

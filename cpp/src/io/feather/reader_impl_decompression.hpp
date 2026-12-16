@@ -31,6 +31,8 @@ struct decoded_buffers {
   // Views either refer to storage or alias original stored-uncompressed IPC payloads.
   std::vector<device_span<uint8_t const>> views;
   bool aliases_input = false;
+  // These input frames require host parsing. Their views are left empty.
+  std::vector<size_t> host_indices;
 };
 
 struct lz4_content_checksum {
@@ -42,9 +44,9 @@ void verify_lz4_content_checksums(std::vector<lz4_content_checksum> const& check
                                   cuda::stream_ref stream,
                                   memory_resources mr);
 
-std::optional<decoded_buffers> decode_lz4_frames(std::vector<ipc_buffer> const& inputs,
-                                                 cuda::stream_ref stream,
-                                                 memory_resources mr);
+decoded_buffers decompress_lz4_frames(std::vector<ipc_buffer> const& inputs,
+                                      cuda::stream_ref stream,
+                                      memory_resources mr);
 
 /**
  * @brief A piece of a compressed buffer that decodes independently.
@@ -66,9 +68,9 @@ struct frame_chunk {
  * @param decoded_size Uncompressed length of the buffer
  * @return Blocks in frame order
  */
-std::vector<frame_chunk> parse_lz4_frame(std::span<uint8_t const> frame,
-                                         std::size_t decoded_size,
-                                         std::optional<uint32_t>& content_checksum);
+std::vector<frame_chunk> parse_lz4_frame_on_host(std::span<uint8_t const> frame,
+                                                 std::size_t decoded_size,
+                                                 std::optional<uint32_t>& content_checksum);
 
 /**
  * @brief Splits a sequence of ZSTD frames into independently decodable frames.
@@ -80,8 +82,8 @@ std::vector<frame_chunk> parse_lz4_frame(std::span<uint8_t const> frame,
  * @param decoded_size Uncompressed length of the buffer
  * @return Frames in order
  */
-std::vector<frame_chunk> parse_zstd_frames(std::span<uint8_t const> frames,
-                                           std::size_t decoded_size);
+std::vector<frame_chunk> parse_zstd_frames_on_host(std::span<uint8_t const> frames,
+                                                   std::size_t decoded_size);
 
 struct decompress_task {
   uint8_t const* src;
