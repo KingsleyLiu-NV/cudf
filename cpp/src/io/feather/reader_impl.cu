@@ -291,14 +291,15 @@ struct body_buffer {
   uint8_t const* host;  ///< nullptr when the body was read directly to the device
   uint8_t const* device;
   std::size_t size;
+  std::optional<flatbuf::CompressionType> codec;
 };
 
 /**
  * @brief Returns the number of bytes a body buffer decodes to.
  */
-std::size_t decoded_size(body_buffer const& buf, std::optional<flatbuf::CompressionType> codec)
+std::size_t decoded_size(body_buffer const& buf)
 {
-  if (not codec.has_value() or buf.size == 0) { return buf.size; }
+  if (not buf.codec.has_value() or buf.size == 0) { return buf.size; }
   CUDF_EXPECTS(buf.size >= compressed_length_prefix_size,
                "Compressed Feather buffer is missing its length prefix");
   auto const length = read_le<int64_t>(buf.host);
@@ -310,14 +311,10 @@ std::size_t decoded_size(body_buffer const& buf, std::optional<flatbuf::Compress
 /**
  * @brief Adds the work needed to decode `buf` into `dst` to the plan.
  */
-void plan_buffer(body_buffer const& buf,
-                 std::optional<flatbuf::CompressionType> codec,
-                 uint8_t* dst,
-                 std::size_t dst_size,
-                 decode_plan& plan)
+void plan_buffer(body_buffer const& buf, uint8_t* dst, std::size_t dst_size, decode_plan& plan)
 {
   if (dst_size == 0) { return; }
-  if (not codec.has_value()) {
+  if (not buf.codec.has_value()) {
     plan.copies.push_back({buf.device, dst, dst_size});
     return;
   }
@@ -328,10 +325,10 @@ void plan_buffer(body_buffer const& buf,
     plan.copies.push_back({device, dst, dst_size});
     return;
   }
-  auto const is_lz4 = *codec == flatbuf::CompressionType_LZ4_FRAME;
+  auto const is_lz4 = *buf.codec == flatbuf::CompressionType_LZ4_FRAME;
   std::optional<uint32_t> checksum;
-  auto const chunks = is_lz4 ? parse_lz4_frame({host, size}, dst_size, checksum)
-                             : parse_zstd_frames({host, size}, dst_size);
+  auto const chunks = is_lz4 ? parse_lz4_frame_on_host({host, size}, dst_size, checksum)
+                             : parse_zstd_frames_on_host({host, size}, dst_size);
   if (checksum) { plan.lz4_checksums.push_back({{dst, dst_size}, *checksum}); }
   auto& decompress = is_lz4 ? plan.lz4 : plan.zstd;
   for (auto const& chunk : chunks) {
@@ -385,7 +382,6 @@ template <typename BodyRef>
 void plan_column(column_spec const& spec,
                  flatbuf::RecordBatch const* batch,
                  BodyRef const& body_ref,
-                 std::optional<flatbuf::CompressionType> codec,
                  std::optional<int64_t> expected_rows,
                  batch_column& col,
                  decode_plan& plan,
@@ -410,15 +406,14 @@ void plan_column(column_spec const& spec,
   auto const validity = body_ref(spec.buffer_index);
   if (col.null_count > 0) {
     CUDF_EXPECTS(validity.size > 0, "Feather column with nulls has no validity buffer");
-    auto const size = decoded_size(validity, codec);
+    auto const size = decoded_size(validity);
     col.null_mask   = make_mask_buffer(col.num_rows, size, stream, mr);
-    plan_buffer(validity, codec, reinterpret_cast<uint8_t*>(col.null_mask->data()), size, plan);
+    plan_buffer(validity, reinterpret_cast<uint8_t*>(col.null_mask->data()), size, plan);
   }
   if (spec.layout == arrow_layout::STRUCT) {
     col.children.resize(spec.children.size());
     for (std::size_t i = 0; i < spec.children.size(); ++i) {
-      plan_column(
-        spec.children[i], batch, body_ref, codec, num_rows, col.children[i], plan, stream, mr);
+      plan_column(spec.children[i], batch, body_ref, num_rows, col.children[i], plan, stream, mr);
     }
     return;
   }
@@ -429,46 +424,46 @@ void plan_column(column_spec const& spec,
                  std::overflow_error);
   }
   auto const values       = body_ref(spec.buffer_index + 1);
-  auto const values_size  = decoded_size(values, codec);
+  auto const values_size  = decoded_size(values);
   auto const plan_offsets = [&](std::size_t width) {
     auto const required = static_cast<std::size_t>(num_rows + 1) * width;
     CUDF_EXPECTS(values_size >= required, "Feather offsets buffer is too small");
     col.values.emplace(stream, mr, values_size, cuda::no_init);
     // The validation kernel already reads each offset. Have it also copy aligned plain offsets.
-    if (!codec && values_size == required &&
+    if (!values.codec && values_size == required &&
         reinterpret_cast<std::uintptr_t>(values.device) % width == 0) {
       col.offsets_to_copy = values.device;
     } else {
-      plan_buffer(values, codec, col.values->data(), values_size, plan);
+      plan_buffer(values, col.values->data(), values_size, plan);
     }
   };
   switch (spec.layout) {
     case arrow_layout::BOOLEAN: {
       col.bits = make_mask_buffer(col.num_rows, values_size, stream, mr);
-      plan_buffer(values, codec, reinterpret_cast<uint8_t*>(col.bits->data()), values_size, plan);
+      plan_buffer(values, reinterpret_cast<uint8_t*>(col.bits->data()), values_size, plan);
       break;
     }
     case arrow_layout::FIXED_WIDTH: {
       CUDF_EXPECTS(values_size >= static_cast<std::size_t>(num_rows) * size_of(spec.type),
                    "Feather values buffer is too small");
       col.values.emplace(stream, mr, values_size, cuda::no_init);
-      plan_buffer(values, codec, col.values->data(), values_size, plan);
+      plan_buffer(values, col.values->data(), values_size, plan);
       break;
     }
     case arrow_layout::LIST: {
       plan_offsets(sizeof(int32_t));
       col.children.resize(1);
       plan_column(
-        spec.children[0], batch, body_ref, codec, std::nullopt, col.children[0], plan, stream, mr);
+        spec.children[0], batch, body_ref, std::nullopt, col.children[0], plan, stream, mr);
       break;
     }
     default: {
       plan_offsets(spec.layout == arrow_layout::UTF8 ? sizeof(int32_t) : sizeof(int64_t));
 
       auto const chars      = body_ref(spec.buffer_index + 2);
-      auto const chars_size = decoded_size(chars, codec);
+      auto const chars_size = decoded_size(chars);
       col.chars.emplace(stream, mr, chars_size, cuda::no_init);
-      plan_buffer(chars, codec, reinterpret_cast<uint8_t*>(col.chars->data()), chars_size, plan);
+      plan_buffer(chars, reinterpret_cast<uint8_t*>(col.chars->data()), chars_size, plan);
       break;
     }
   }
@@ -715,34 +710,8 @@ column_name_info make_name_info(column_spec const& spec)
   return info;
 }
 
-}  // namespace
-
-table_with_metadata read(datasource& source,
-                         file_footer const& file,
-                         std::optional<std::vector<std::string>> const& columns,
-                         bool use_async_file_read,
-                         cuda::stream_ref stream,
-                         cudf::memory_resources mr)
-{
-  auto const host_read_exact = [&source](size_t offset, size_t size) {
-    auto result = source.host_read(offset, size);
-    CUDF_EXPECTS(result && result->size() == size, "Short host read from Feather source");
-    return result;
-  };
-  auto const leading_magic = cudf::detail::round_up_safe(file_magic_size, ipc_alignment);
-  auto const footer_offset = file.offset;
-  auto const footer        = flatbuf::GetFooter(file.data());
-  CUDF_EXPECTS(footer->dictionaries() == nullptr || footer->dictionaries()->size() == 0,
-               "Feather files with dictionary batches are not supported",
-               unsupported_feather);
-
-  auto const specs       = select_columns(footer->schema(), columns);
-  auto const num_batches = footer->recordBatches() ? footer->recordBatches()->size() : 0;
-
-  // Batch columns are intermediate when several batches are concatenated
-  auto const batch_mr =
-    num_batches > 1 ? cudf::memory_resources{mr.get_temporary_mr(), mr.get_temporary_mr()} : mr;
-
+// Keep input storage alive until all queued copies and decompressions have finished.
+struct record_batch_reader {
   std::vector<std::unique_ptr<datasource::buffer>> host_bodies;
   std::optional<cudf::detail::host_vector<uint8_t>> zstd_host_body;
   std::vector<cudf::detail::host_vector<uint8_t>> pinned_bodies;
@@ -752,66 +721,17 @@ table_with_metadata read(datasource& source,
   decode_plan plan;
   int64_t total_rows = 0;
 
-  for (uint32_t b = 0; b < num_batches; ++b) {
-    auto const block = footer->recordBatches()->Get(b);
-    CUDF_EXPECTS(block->offset() >= static_cast<int64_t>(leading_magic) &&
-                   block->metaDataLength() >= static_cast<int32_t>(sizeof(int32_t)) &&
-                   block->bodyLength() >= 0,
-                 "Invalid Feather record batch block");
-    auto const offset        = static_cast<size_t>(block->offset());
-    auto const metadata_size = static_cast<size_t>(block->metaDataLength());
-    auto const body_size     = static_cast<size_t>(block->bodyLength());
-    CUDF_EXPECTS(offset <= footer_offset && metadata_size <= footer_offset - offset &&
-                   body_size <= footer_offset - offset - metadata_size,
-                 "Feather record batch block is out of bounds");
-    auto const meta         = host_read_exact(offset, metadata_size);
-    std::size_t prefix_size = sizeof(int32_t);
-    if (read_le<uint32_t>(meta->data()) == continuation_marker) { prefix_size += sizeof(int32_t); }
-    CUDF_EXPECTS(meta->size() >= prefix_size, "Truncated Feather record batch message");
-    auto const message_size = read_le<int32_t>(meta->data() + prefix_size - sizeof(int32_t));
-    CUDF_EXPECTS(message_size > 0 && prefix_size + message_size <= meta->size(),
-                 "Invalid Feather record batch message size");
-    flatbuffers::Verifier message_verifier(meta->data() + prefix_size, message_size);
-    CUDF_EXPECTS(flatbuf::VerifyMessageBuffer(message_verifier),
-                 "Corrupted Feather record batch message");
-    auto const message = flatbuf::GetMessage(meta->data() + prefix_size);
-    auto const batch   = message->header_as_RecordBatch();
-    CUDF_EXPECTS(batch != nullptr && batch->nodes() != nullptr && batch->buffers() != nullptr,
-                 "Feather file block does not reference a record batch");
-
-    auto const num_rows = batch->length();
-    CUDF_EXPECTS(num_rows >= 0 && num_rows <= std::numeric_limits<size_type>::max() - total_rows,
-                 "Feather file has more rows than cudf supports",
-                 std::overflow_error);
-    total_rows += num_rows;
-
-    auto codec = batch->compression() != nullptr
-                   ? std::optional<flatbuf::CompressionType>{batch->compression()->codec()}
-                   : std::optional<flatbuf::CompressionType>{};
-    CUDF_EXPECTS(batch->compression() == nullptr ||
-                   batch->compression()->method() == flatbuf::BodyCompressionMethod_BUFFER,
-                 "Unsupported Feather body compression method",
-                 unsupported_feather);
-
-    CUDF_EXPECTS(!codec || *codec == flatbuf::CompressionType_LZ4_FRAME ||
-                   *codec == flatbuf::CompressionType_ZSTD,
-                 "Unsupported Feather compression codec",
-                 unsupported_feather);
-    auto const is_lz4          = codec == flatbuf::CompressionType_LZ4_FRAME;
+  uint8_t const* read_batch_data(datasource& source,
+                                 buffer_range body,
+                                 std::optional<flatbuf::CompressionType> codec,
+                                 bool use_async_file_read,
+                                 rmm::device_buffer& device_body,
+                                 pending_body_read& pending,
+                                 cuda::stream_ref stream)
+  {
+    auto const body_offset     = body.offset;
+    auto const body_size       = body.bytes;
     auto const needs_host_body = codec == flatbuf::CompressionType_ZSTD;
-
-    // Zstd frame boundaries are parsed on the host before GPU decompression.
-    auto const body_offset   = offset + metadata_size;
-    uint8_t const* host_body = nullptr;
-    auto& device_body        = device_bodies.emplace_back(body_size, stream, mr.get_temporary_mr());
-    pending_body_read pending;
-    auto const copy_body_to_host = [&] {
-      auto& body = pinned_bodies.emplace_back(cudf::detail::make_pinned_vector_async(
-        device_span<uint8_t const>{static_cast<uint8_t const*>(device_body.data()), body_size},
-        stream));
-      stream.sync();
-      return body.data();
-    };
     if (needs_host_body && body_size != 0) {
       // CPU frame inspection already needs these bytes. Read into pinned storage
       // so the same buffer can feed the GPU decompressor.
@@ -821,11 +741,12 @@ table_with_metadata read(datasource& source,
       zstd_host_body->resize(body_size, thrust::no_init);
       CUDF_EXPECTS(source.host_read(body_offset, body_size, zstd_host_body->data()) == body_size,
                    "Short host read from Feather source");
-      host_body = zstd_host_body->data();
+      auto const* host_body = zstd_host_body->data();
       CUDF_CUDA_TRY(cudf::detail::memcpy_async(device_body.data(), host_body, body_size, stream));
       // GPU decode uses the device copy. CPU frame parsing finishes before the next batch reuses
       // the pinned storage, so only one record batch of pinned memory is needed.
       stream.sync();
+      return host_body;
     } else if (body_size != 0 && use_async_file_read && !codec &&
                source.is_device_read_preferred(body_size)) {
       pending.bytes = source.device_read_async(
@@ -836,95 +757,158 @@ table_with_metadata read(datasource& source,
           body_offset, body_size, static_cast<uint8_t*>(device_body.data()), stream) == body_size,
         "Short device read from Feather source");
     } else {
-      auto& body = host_bodies.emplace_back(host_read_exact(body_offset, body_size));
-      host_body  = body->data();
+      auto& input = host_bodies.emplace_back(source.host_read(body_offset, body_size));
+      CUDF_EXPECTS(input && input->size() == body_size, "Short host read from Feather source");
+      auto const* host_body = input->data();
       if (body_size != 0) {
         CUDF_CUDA_TRY(cudf::detail::memcpy_async(device_body.data(), host_body, body_size, stream));
         // A datasource may return pinned host memory. Finish the transfer before
         // the input buffer can be released, even if later validation throws.
         stream.sync();
       }
+      return host_body;
     }
-
-    auto const stored_body_ref = [&](int32_t index) {
-      CUDF_EXPECTS(index >= 0 && index < static_cast<int32_t>(batch->buffers()->size()),
-                   "Feather record batch has too few buffers");
-      auto const buf = batch->buffers()->Get(index);
-      CUDF_EXPECTS(buf->offset() >= 0 && buf->length() >= 0,
-                   "Invalid Feather buffer offset or length");
-      auto const buffer_offset = static_cast<size_t>(buf->offset());
-      auto const buffer_size   = static_cast<size_t>(buf->length());
-      CUDF_EXPECTS(buffer_offset <= body_size && buffer_size <= body_size - buffer_offset,
-                   "Feather buffer is out of bounds");
-      if (buffer_size == 0) { return body_buffer{nullptr, nullptr, 0}; }
-      return body_buffer{host_body ? host_body + buffer_offset : nullptr,
-                         static_cast<uint8_t const*>(device_body.data()) + buffer_offset,
-                         buffer_size};
-    };
-
-    std::vector<size_t> lz4_buffer_indices;
-    if (is_lz4) {
-      auto const num_stored_buffers = batch->buffers()->size();
-      lz4_buffer_indices.resize(num_stored_buffers, num_stored_buffers);
-      std::vector<ipc_buffer> compressed;
-      auto const add_buffers = [&](auto const& self, column_spec const& spec) -> void {
-        for (int32_t index = spec.buffer_index;
-             index < spec.buffer_index + num_buffers(spec.layout);
-             ++index) {
-          auto const stored = stored_body_ref(index);
-          if (stored.size != 0 && lz4_buffer_indices[index] == num_stored_buffers) {
-            lz4_buffer_indices[index] = compressed.size();
-            compressed.push_back({{stored.device, stored.size}, 0});
-          }
-        }
-        for (auto const& child : spec.children) {
-          self(self, child);
-        }
-      };
-      for (auto const& spec : specs) {
-        add_buffers(add_buffers, spec);
-      }
-      auto decoded = decode_lz4_frames(compressed, stream, mr);
-      if (decoded) {
-        lz4_bodies.push_back(std::move(*decoded));
-        codec.reset();
-      } else if (host_body == nullptr) {
-        // Large independent-block frames can exceed the tiled GPU parser's
-        // block limit. Locate those blocks on the host and decompress on GPU.
-        host_body = copy_body_to_host();
-      }
-    }
-    auto const body_ref = [&](int32_t index) -> body_buffer {
-      auto const stored = stored_body_ref(index);
-      if (!is_lz4 || codec || stored.size == 0) { return stored; }
-      auto const decoded = lz4_bodies.back().views[lz4_buffer_indices[index]];
-      return {nullptr, decoded.data(), decoded.size()};
-    };
-
-    auto& batch_columns = batches.emplace_back(specs.size());
-    for (std::size_t c = 0; c < specs.size(); ++c) {
-      plan_column(specs[c],
-                  batch,
-                  body_ref,
-                  codec,
-                  num_rows,
-                  batch_columns[c],
-                  plan,
-                  stream,
-                  batch_mr.get_output_mr());
-    }
-    // Plain column planning uses offsets from the IPC metadata and device addresses only.
-    if (pending.bytes.valid()) {
-      CUDF_EXPECTS(pending.bytes.get() == body_size, "Short device read from Feather source");
-    }
+    return nullptr;
   }
 
-  batched_copy_async(plan.copies, stream, mr);
-  decompress(nvcomp::compression_type::LZ4, std::move(plan.lz4), stream, mr);
-  decompress(nvcomp::compression_type::ZSTD, std::move(plan.zstd), stream, mr);
-  verify_lz4_content_checksums(plan.lz4_checksums, stream, mr);
-  check_batch_offsets(specs, batches, stream, mr);
+  void read_record_batches(datasource& source,
+                           batch_metadata const& metadata,
+                           host_frame_offsets const& host_frames,
+                           std::vector<column_spec> const& specs,
+                           bool use_async_file_read,
+                           cuda::stream_ref stream,
+                           memory_resources mr,
+                           memory_resources batch_mr)
+  {
+    for (auto const& [message, body] : metadata.records) {
+      auto const* batch = message->header_as_RecordBatch();
+      CUDF_EXPECTS(batch != nullptr && batch->nodes() != nullptr && batch->buffers() != nullptr,
+                   "Feather file block does not reference a record batch");
 
+      auto const num_rows = batch->length();
+      CUDF_EXPECTS(num_rows >= 0 && num_rows <= std::numeric_limits<size_type>::max() - total_rows,
+                   "Feather file has more rows than cudf supports",
+                   std::overflow_error);
+      total_rows += num_rows;
+
+      auto codec = batch->compression() != nullptr
+                     ? std::optional<flatbuf::CompressionType>{batch->compression()->codec()}
+                     : std::optional<flatbuf::CompressionType>{};
+      CUDF_EXPECTS(batch->compression() == nullptr ||
+                     batch->compression()->method() == flatbuf::BodyCompressionMethod_BUFFER,
+                   "Unsupported Feather body compression method",
+                   unsupported_feather);
+
+      CUDF_EXPECTS(!codec || *codec == flatbuf::CompressionType_LZ4_FRAME ||
+                     *codec == flatbuf::CompressionType_ZSTD,
+                   "Unsupported Feather compression codec",
+                   unsupported_feather);
+      auto const is_lz4      = codec == flatbuf::CompressionType_LZ4_FRAME;
+      auto const body_offset = body.offset;
+      auto const body_size   = body.bytes;
+      auto& device_body      = device_bodies.emplace_back(body_size, stream, mr.get_temporary_mr());
+      pending_body_read pending;
+      auto const* host_body =
+        read_batch_data(source, body, codec, use_async_file_read, device_body, pending, stream);
+      auto const copy_body_to_host = [&] {
+        auto& copy = pinned_bodies.emplace_back(cudf::detail::make_pinned_vector_async(
+          device_span<uint8_t const>{static_cast<uint8_t const*>(device_body.data()), body_size},
+          stream));
+        stream.sync();
+        return copy.data();
+      };
+      auto const stored_body_ref = [&](int32_t index) {
+        CUDF_EXPECTS(index >= 0 && index < static_cast<int32_t>(batch->buffers()->size()),
+                     "Feather record batch has too few buffers");
+        auto const buf = batch->buffers()->Get(index);
+        CUDF_EXPECTS(buf->offset() >= 0 && buf->length() >= 0,
+                     "Invalid Feather buffer offset or length");
+        auto const buffer_offset = static_cast<size_t>(buf->offset());
+        auto const buffer_size   = static_cast<size_t>(buf->length());
+        CUDF_EXPECTS(buffer_offset <= body_size && buffer_size <= body_size - buffer_offset,
+                     "Feather buffer is out of bounds");
+        if (buffer_size == 0) { return body_buffer{}; }
+        return body_buffer{host_body ? host_body + buffer_offset : nullptr,
+                           static_cast<uint8_t const*>(device_body.data()) + buffer_offset,
+                           buffer_size,
+                           codec};
+      };
+
+      std::vector<size_t> lz4_buffer_indices;
+      if (is_lz4) {
+        auto const num_stored_buffers = batch->buffers()->size();
+        lz4_buffer_indices.resize(num_stored_buffers, num_stored_buffers);
+        std::vector<ipc_buffer> compressed;
+        // A batch may mix frames that require host parsing with linked frames
+        // that only the device parser can handle.
+        bool needs_host        = false;
+        auto const add_buffers = [&](auto const& self, column_spec const& spec) -> void {
+          for (int32_t index = spec.buffer_index;
+               index < spec.buffer_index + num_buffers(spec.layout);
+               ++index) {
+            auto const stored = stored_body_ref(index);
+            if (stored.size != 0 && lz4_buffer_indices[index] == num_stored_buffers) {
+              auto const offset = body_offset + batch->buffers()->Get(index)->offset();
+              if (host_frames.contains(offset)) {
+                needs_host = true;
+                continue;
+              }
+              lz4_buffer_indices[index] = compressed.size();
+              compressed.push_back({{stored.device, stored.size}, 0});
+            }
+          }
+          for (auto const& child : spec.children) {
+            self(self, child);
+          }
+        };
+        for (auto const& spec : specs) {
+          add_buffers(add_buffers, spec);
+        }
+        auto& decoded = lz4_bodies.emplace_back(decompress_lz4_frames(compressed, stream, mr));
+        if ((needs_host || !decoded.host_indices.empty()) && host_body == nullptr) {
+          host_body = copy_body_to_host();
+        }
+      }
+      auto const body_ref = [&](int32_t index) -> body_buffer {
+        auto const stored = stored_body_ref(index);
+        if (!is_lz4 || stored.size == 0) { return stored; }
+        auto const& decoded = lz4_bodies.back();
+        auto const i        = lz4_buffer_indices[index];
+        if (i == batch->buffers()->size() || std::ranges::binary_search(decoded.host_indices, i)) {
+          return stored;
+        }
+        auto const view = decoded.views[i];
+        return {nullptr, view.data(), view.size(), std::nullopt};
+      };
+
+      auto& batch_columns = batches.emplace_back(specs.size());
+      for (std::size_t c = 0; c < specs.size(); ++c) {
+        plan_column(specs[c],
+                    batch,
+                    body_ref,
+                    num_rows,
+                    batch_columns[c],
+                    plan,
+                    stream,
+                    batch_mr.get_output_mr());
+      }
+      // Plain column planning uses offsets from the IPC metadata and device addresses only.
+      if (pending.bytes.valid()) {
+        CUDF_EXPECTS(pending.bytes.get() == body_size, "Short device read from Feather source");
+      }
+    }
+  }
+};
+
+table_with_metadata materialize_columns(std::vector<column_spec> const& specs,
+                                        std::vector<std::vector<batch_column>>& batches,
+                                        int64_t total_rows,
+                                        flatbuf::Footer const* footer,
+                                        cuda::stream_ref stream,
+                                        memory_resources mr,
+                                        memory_resources batch_mr)
+{
+  auto const num_batches = batches.size();
   std::vector<std::unique_ptr<column>> output;
   table_metadata metadata;
   output.reserve(specs.size());
@@ -962,10 +946,50 @@ table_with_metadata read(datasource& source,
   }
   metadata.num_rows_per_source = {static_cast<std::size_t>(total_rows)};
 
+  return {std::make_unique<table>(std::move(output)), std::move(metadata)};
+}
+
+}  // namespace
+
+table_with_metadata read(datasource& source,
+                         file_footer const& file,
+                         batch_metadata const& metadata,
+                         host_frame_offsets const& host_frames,
+                         std::optional<std::vector<std::string>> const& columns,
+                         bool use_async_file_read,
+                         cuda::stream_ref stream,
+                         cudf::memory_resources mr)
+{
+  auto const footer = flatbuf::GetFooter(file.data());
+  CUDF_EXPECTS(footer->dictionaries() == nullptr || footer->dictionaries()->size() == 0,
+               "Feather files with dictionary batches are not supported",
+               unsupported_feather);
+
+  auto const specs       = select_columns(footer->schema(), columns);
+  auto const num_batches = metadata.records.size();
+
+  // Batch columns are intermediate when several batches are concatenated
+  auto const batch_mr =
+    num_batches > 1 ? cudf::memory_resources{mr.get_temporary_mr(), mr.get_temporary_mr()} : mr;
+
+  record_batch_reader reader;
+  reader.read_record_batches(
+    source, metadata, host_frames, specs, use_async_file_read, stream, mr, batch_mr);
+  auto& plan = reader.plan;
+  batched_copy_async(plan.copies, stream, mr);
+  decompress(nvcomp::compression_type::LZ4, std::move(plan.lz4), stream, mr);
+  decompress(nvcomp::compression_type::ZSTD, std::move(plan.zstd), stream, mr);
+  verify_lz4_content_checksums(plan.lz4_checksums, stream, mr);
+  check_batch_offsets(specs, reader.batches, stream, mr);
+
+  auto result =
+    materialize_columns(specs, reader.batches, reader.total_rows, footer, stream, mr, batch_mr);
   // Standard file device reads have completed. Leave GPU-only assembly ordered by the
   // caller's stream, and keep the synchronization for host-backed inputs.
-  if (zstd_host_body || !pinned_bodies.empty() || !host_bodies.empty()) { stream.sync(); }
-  return {std::make_unique<table>(std::move(output)), std::move(metadata)};
+  if (reader.zstd_host_body || !reader.pinned_bodies.empty() || !reader.host_bodies.empty()) {
+    stream.sync();
+  }
+  return result;
 }
 
 }  // namespace cudf::io::feather::detail

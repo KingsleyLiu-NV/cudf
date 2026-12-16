@@ -26,15 +26,26 @@ feather_read_result read_feather(feather_reader_options const& options,
   CUDF_EXPECTS(sources.size() == 1, "Feather format only supports single source");
   auto& input         = *sources.front();
   auto const file     = read_footer(input);
+  auto const batches  = read_batch_metadata(input, file);
   auto const& columns = options.get_columns();
+  host_frame_offsets host_frames;
   // Preserve the distinction between an omitted projection and an explicit empty projection.
   if (!columns || !columns->empty()) {
     std::vector<std::string> const all_columns;
-    auto result = try_read_fixed_width(
-      input, file, columns ? *columns : all_columns, options.get_decode_dictionaries(), stream, mr);
-    if (result) { return std::move(*result); }
+    if (auto plan = make_fixed_width_plan(file, batches, columns ? *columns : all_columns)) {
+      auto result = read_fixed_width(
+        input, std::move(*plan), host_frames, options.get_decode_dictionaries(), stream, mr);
+      if (result) { return std::move(*result); }
+    }
   }
-  return {read(input, file, columns, options.get_source().type() == io_type::FILEPATH, stream, mr),
+  return {read(input,
+               file,
+               batches,
+               host_frames,
+               columns,
+               options.get_source().type() == io_type::FILEPATH,
+               stream,
+               mr),
           std::nullopt};
 }
 

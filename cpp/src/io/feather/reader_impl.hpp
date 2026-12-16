@@ -17,7 +17,12 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+namespace cudf::io::arrow_ipc::flatbuf {
+struct Message;
+}
 
 namespace cudf::io::feather::detail {
 
@@ -72,24 +77,42 @@ struct file_footer {
 
 file_footer read_footer(datasource& source);
 
-// Builds the buffer plan used by the fixed-width reader.
-std::optional<read_plan> read_fixed_width_metadata(datasource& source,
-                                                   file_footer const& footer,
-                                                   std::vector<std::string> const& columns);
+struct batch_message {
+  arrow_ipc::flatbuf::Message const* message;
+  buffer_range body;
+};
+
+// Keep the verified messages alive across reader selection and fallback.
+struct batch_metadata {
+  std::vector<std::unique_ptr<uint8_t[]>> storage;
+  std::vector<batch_message> dictionaries;
+  std::vector<batch_message> records;
+};
+
+batch_metadata read_batch_metadata(datasource& source, file_footer const& file);
+
+std::optional<read_plan> make_fixed_width_plan(file_footer const& file,
+                                               batch_metadata const& metadata,
+                                               std::vector<std::string> const& columns);
+
+// Absolute IPC buffer offsets rejected by the device parser, across combined batches.
+using host_frame_offsets = std::unordered_set<std::size_t>;
 
 // Reads supported fixed-width columns, including dictionaries with fixed-width keys.
 // Accepts uncompressed and LZ4 record and dictionary batches.
 // Returns no result when the general reader should handle the file.
-std::optional<feather_read_result> try_read_fixed_width(datasource& source,
-                                                        file_footer const& file,
-                                                        std::vector<std::string> const& columns,
-                                                        bool decode_dictionaries,
-                                                        cuda::stream_ref stream,
-                                                        memory_resources mr);
+std::optional<feather_read_result> read_fixed_width(datasource& source,
+                                                    read_plan plan,
+                                                    host_frame_offsets& host_frames,
+                                                    bool decode_dictionaries,
+                                                    cuda::stream_ref stream,
+                                                    memory_resources mr);
 
 // Reads complete record batch bodies and converts the selected Arrow arrays to cuDF columns.
 table_with_metadata read(datasource& source,
                          file_footer const& file,
+                         batch_metadata const& batches,
+                         host_frame_offsets const& host_frames,
                          std::optional<std::vector<std::string>> const& columns,
                          bool use_async_file_read,
                          cuda::stream_ref stream,
