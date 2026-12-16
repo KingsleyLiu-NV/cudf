@@ -6,6 +6,7 @@ from . cimport (
     avro,
     datasource,
     experimental,
+    feather,
     json,
     orc,
     parquet,
